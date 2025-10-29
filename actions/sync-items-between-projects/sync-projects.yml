@@ -1,0 +1,95 @@
+name: Sync Items Between Projects
+
+on:
+  project_card:
+    types: [created]
+
+jobs:
+  sync-project-item:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Sync project item
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const sourceProjectId = '${{ secrets.SOURCE_PROJECT_ID }}'; // Source project
+            const targetProjectId = '${{ secrets.TARGET_PROJECT_ID }}'; // Target project to sync to
+            const syncDirection = 'forward'; // 'forward', 'backward', or 'both'
+            
+            // Get the card that was created
+            const cardUrl = context.payload.project_card.content_url;
+            const cardId = context.payload.project_card.id;
+            
+            console.log(`Card created: ${cardUrl}`);
+            
+            // Extract issue/PR number and repo from card URL
+            const urlMatch = cardUrl.match(/\/([\w-]+\/[\w-]+)\/(issues|pull)\/(\d+)$/);
+            if (!urlMatch) {
+              console.log('Unable to parse content URL');
+              return;
+            }
+            
+            const [_, repoPath, type, number] = urlMatch;
+            const [owner, repo] = repoPath.split('/');
+            
+            // Get the issue or PR node ID
+            const { data } = type === 'issues'
+              ? await octokit.rest.issues.get({ owner, repo, issue_number: parseInt(number) })
+              : await octokit.rest.pulls.get({ owner, repo, pull_number: parseInt(number) });
+            
+            const contentNodeId = data.node_id;
+            
+            // Check if item already exists in target project
+            const { data: existingItems } = await octokit.graphql(`
+              query checkExistingItems($targetProjectId: ID!) {
+                node(id: $targetProjectId) {
+                  ... on ProjectV2 {
+                    items(first: 100) {
+                      nodes {
+                        id
+                        content {
+                          ... on Issue {
+                            id
+                            number
+                          }
+                          ... on PullRequest {
+                            id
+                            number
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            `, {
+              targetProjectId: targetProjectId
+            });
+            
+            const exists = existingItems.node.items.nodes.some(
+              item => item.content && item.content.id === contentNodeId
+            );
+            
+            if (exists) {
+              console.log('Item already exists in target project');
+              return;
+            }
+            
+            // Add the item to target project
+            await octokit.graphql(`
+              mutation addToTargetProject($contentId: ID!, $targetProjectId: ID!) {
+                addProjectV2ItemById(input: {
+                  projectId: $targetProjectId
+                  contentId: $contentId
+                }) {
+                  item {
+                    id
+                  }
+                }
+              }
+            `, {
+              contentId: contentNodeId,
+              targetProjectId: targetProjectId
+            });
+            
+            console.log(`Synced ${type} #${number} to target project`);

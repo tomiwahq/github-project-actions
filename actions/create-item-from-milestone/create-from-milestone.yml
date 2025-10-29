@@ -1,0 +1,149 @@
+name: Create Project Item from Milestone
+
+on:
+  issues:
+    types: [milestoned]
+  pull_request:
+    types: [milestoned]
+
+jobs:
+  add-to-project:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Add to project based on milestone
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const projectId = '${{ secrets.PROJECT_ID }}'; // Your project ID
+            const contentNodeId = github.event_name === 'pull_request'
+              ? context.payload.pull_request.node_id
+              : context.payload.issue.node_id;
+            
+            const milestone = github.event_name === 'pull_request'
+              ? context.payload.pull_request.milestone
+              : context.payload.issue.milestone;
+            
+            if (!milestone) {
+              console.log('No milestone on this item');
+              return;
+            }
+            
+            // Configure milestone-to-field mappings (optional)
+            const milestoneMappings = {
+              // Example:
+              // 'v1.0.0': { status: 'Active Sprint', priority: 'High' },
+              // 'v2.0.0': { status: 'Backlog', priority: 'Medium' }
+            };
+            
+            console.log(`Adding to project based on milestone: ${milestone.title}`);
+            
+            // Add the item to project
+            await octokit.graphql(`
+              mutation addToProject($contentId: ID!, $projectId: ID!) {
+                addProjectV2ItemById(input: {
+                  projectId: $projectId
+                  contentId: $contentId
+                }) {
+                  item {
+                    id
+                  }
+                }
+              }
+            `, {
+              contentId: contentNodeId,
+              projectId: projectId
+            });
+            
+            console.log('Added to project');
+            
+            // Apply milestone-based field mappings if configured
+            const mapping = milestoneMappings[milestone.title];
+            if (!mapping) {
+              return;
+            }
+            
+            // Get project fields
+            const { data: projectData } = await octokit.graphql(`
+              query getProjectFields($projectId: ID!) {
+                node(id: $projectId) {
+                  ... on ProjectV2 {
+                    fields(first: 20) {
+                      nodes {
+                        ... on ProjectV2Field {
+                          id
+                          name
+                          dataType
+                        }
+                        ... on ProjectV2SingleSelectField {
+                          id
+                          name
+                          options {
+                            id
+                            name
+                          }
+                        }
+                      }
+                    }
+                    items(first: 100) {
+                      nodes {
+                        id
+                        content {
+                          ... on Issue {
+                            id
+                          }
+                          ... on PullRequest {
+                            id
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            `, {
+              projectId: projectId
+            });
+            
+            const project = projectData.node;
+            const fieldsMap = {};
+            project.fields.nodes.forEach(field => {
+              fieldsMap[field.name] = field;
+            });
+            
+            // Find the just-added item
+            const targetItem = project.items.nodes.find(
+              item => item.content && item.content.id === contentNodeId
+            );
+            
+            if (targetItem) {
+              // Update fields based on mapping
+              for (const [fieldName, fieldValue] of Object.entries(mapping)) {
+                const field = fieldsMap[fieldName];
+                if (!field || field.dataType !== 'SINGLE_SELECT') continue;
+                
+                const option = field.options.find(opt => opt.name === fieldValue);
+                if (!option) continue;
+                
+                await octokit.graphql(`
+                  mutation updateField($projectId: ID!, $itemId: ID!, $fieldId: ID!, $value: String!) {
+                    updateProjectV2ItemFieldValue(input: {
+                      projectId: $projectId
+                      itemId: $itemId
+                      fieldId: $fieldId
+                      value: { singleSelectOptionId: $value }
+                    }) {
+                      projectV2Item {
+                        id
+                      }
+                    }
+                  }
+                `, {
+                  projectId: projectId,
+                  itemId: targetItem.id,
+                  fieldId: field.id,
+                  value: option.id
+                });
+                
+                console.log(`Set ${fieldName} to ${fieldValue}`);
+              }
+            }

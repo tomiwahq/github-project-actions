@@ -1,0 +1,124 @@
+name: Update Project Item on PR Merge
+
+on:
+  pull_request:
+    types: [closed]
+
+jobs:
+  update-project-item:
+    runs-on: ubuntu-latest
+    if: github.event.pull_request.merged == true
+    steps:
+      - name: Update project item
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const projectId = '${{ secrets.PROJECT_ID }}'; // Your project ID
+            const statusValue = "Done"; // Change to your project's status values
+            
+            // Get the PR node ID
+            const prNodeId = context.payload.pull_request.node_id;
+            
+            // Find the project item associated with this PR
+            const { data } = await octokit.graphql(`
+              query findProjectItem($projectId: ID!, $contentId: ID!) {
+                node(id: $projectId) {
+                  ... on ProjectV2 {
+                    items(first: 10, query: "") {
+                      nodes {
+                        id
+                        content {
+                          ... on PullRequest {
+                            id
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            `, {
+              projectId: projectId,
+              contentId: prNodeId
+            });
+            
+            // Get the project's status field
+            const project = await octokit.graphql(`
+              query getProjectFields($projectId: ID!) {
+                node(id: $projectId) {
+                  ... on ProjectV2 {
+                    field(id: "status") {
+                      ... on ProjectV2SingleSelectField {
+                        id
+                        options {
+                          id
+                          name
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            `, {
+              projectId: projectId
+            });
+            
+            const statusField = project.node.field;
+            const statusOption = statusField.options.find(opt => opt.name === statusValue);
+            
+            if (!statusOption) {
+              throw new Error(`Status "${statusValue}" not found in project`);
+            }
+            
+            // Find the project item
+            const items = await octokit.graphql(`
+              query findProjectItemByContent($projectId: ID!) {
+                node(id: $projectId) {
+                  ... on ProjectV2 {
+                    items(first: 100) {
+                      nodes {
+                        id
+                        content {
+                          ... on PullRequest {
+                            id
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            `, {
+              projectId: projectId
+            });
+            
+            const targetItem = items.node.items.nodes.find(
+              item => item.content && item.content.id === prNodeId
+            );
+            
+            if (targetItem) {
+              // Update the item's status
+              await octokit.graphql(`
+                mutation updateProjectItemField($projectId: ID!, $itemId: ID!, $fieldId: ID!, $value: String!) {
+                  updateProjectV2ItemFieldValue(input: {
+                    projectId: $projectId
+                    itemId: $itemId
+                    fieldId: $fieldId
+                    value: { singleSelectOptionId: $value }
+                  }) {
+                    projectV2Item {
+                      id
+                    }
+                  }
+                }
+              `, {
+                projectId: projectId,
+                itemId: targetItem.id,
+                fieldId: statusField.id,
+                value: statusOption.id
+              });
+              
+              console.log(`Updated project item to status: ${statusValue}`);
+            } else {
+              console.log('No project item found for this PR');
+            }

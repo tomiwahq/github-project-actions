@@ -1,0 +1,93 @@
+name: Auto-Close Project Item
+
+on:
+  issues:
+    types: [closed]
+
+jobs:
+  close-project-item:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Close project item
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const projectId = '${{ secrets.PROJECT_ID }}'; // Your project ID
+            const closedStatus = "Done"; // Change to match your project's closed status
+            
+            // Get the issue node ID
+            const issueNodeId = context.payload.issue.node_id;
+            
+            // Get the project's status field
+            const { data: projectData } = await octokit.graphql(`
+              query getProject($projectId: ID!) {
+                node(id: $projectId) {
+                  ... on ProjectV2 {
+                    field(id: "status") {
+                      ... on ProjectV2SingleSelectField {
+                        id
+                        options {
+                          id
+                          name
+                        }
+                      }
+                    }
+                    items(first: 100) {
+                      nodes {
+                        id
+                        content {
+                          ... on Issue {
+                            id
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            `, {
+              projectId: projectId
+            });
+            
+            const project = projectData.node;
+            const statusField = project.field;
+            
+            // Find the correct status option
+            const statusOption = statusField.options.find(opt => opt.name === closedStatus);
+            
+            if (!statusOption) {
+              console.log(`Status "${closedStatus}" not found. Available: ${statusField.options.map(opt => opt.name).join(', ')}`);
+              return;
+            }
+            
+            // Find the project item for this issue
+            const targetItem = project.items.nodes.find(
+              item => item.content && item.content.id === issueNodeId
+            );
+            
+            if (targetItem) {
+              // Update the item's status
+              await octokit.graphql(`
+                mutation updateProjectItemField($projectId: ID!, $itemId: ID!, $fieldId: ID!, $value: String!) {
+                  updateProjectV2ItemFieldValue(input: {
+                    projectId: $projectId
+                    itemId: $itemId
+                    fieldId: $fieldId
+                    value: { singleSelectOptionId: $value }
+                  }) {
+                    projectV2Item {
+                      id
+                    }
+                  }
+                }
+              `, {
+                projectId: projectId,
+                itemId: targetItem.id,
+                fieldId: statusField.id,
+                value: statusOption.id
+              });
+              
+              console.log(`Updated project item status to: ${closedStatus}`);
+            } else {
+              console.log('No project item found for this issue');
+            }
